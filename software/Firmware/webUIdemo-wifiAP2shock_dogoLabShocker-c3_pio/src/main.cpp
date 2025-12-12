@@ -2,16 +2,18 @@
 #include <WiFi.h>           // ESP32 版 WiFi 库
 #include <WebServer.h>      // ESP32 版 WebServer 库
 #include <DNSServer.h>      // ESP32 同样支持该库
-#include <BLEDevice.h>
-#include <BLEUtils.h>
-#include <BLEServer.h>
+#include <esp_wifi.h>       // 底层 MAC 读取
+#include <esp_system.h>
+#include <esp_mac.h>
 #include "shockModule.h"    // 电击功能头文件
 #include "Adafruit_NeoPixel.h"
 #include "Arduino_BMI270_BMM150.h"
+#include "main.h"
+#include "generateHTML.h"
 
 
 // ------------------ 宏定义及全局变量 ------------------
-#define MAX_CONNECTIONS_NUM 3
+#define MAX_CONNECTIONS_NUM 3 // 遥控热点最大连接数
 
 // const int ledPin = 2; // 如果你的板载 LED 在 GPIO2，那就保留；否则请改为实际 IO 口
 const int batDetPin = 0;
@@ -19,15 +21,13 @@ const int swPin = 3;
 const int pwCtlPin = 1;
 
 // 网页控制缓存参数
-int slider_temp[5] = {0};
+int slider_temp[5] = {0, 0, 0, 1, 0};
 uint8_t switch_temp = 0;
-String selectedMode_temp = "Option 0"; // 默认选项
-
-String generateHTML();
+String selectedMode_temp = "2"; // 默认模式：SHOCK_MODE_AC_BIDIR
 
 char wifiName[32];
 const char* ssid = "SHOCK⚡32c3 ";  // 可以自行改成 "SHOCK⚡32 " 等
-const char* password = "07210721";
+const char* password = "";
 
 const byte DNS_PORT = 53;                // DNS 端口号
 IPAddress apIP(192, 168, 4, 1);          // ESP32 AP 模式的 IP
@@ -36,7 +36,14 @@ WebServer webServer(80);   // ESP32 版 WebServer
 DNSServer dnsServer;
 
 // 声明一个电刺激结构体
-shockPluse_t shockPluse_s;
+shockPluse_t shockPluse_s = {
+    .GPIO_Pin_Boost_L = 7,
+    .GPIO_Pin_Net_P   = 10,
+    .GPIO_Pin_Net_N   = 6,
+    .LEDC_CHANNEL     = 0,
+    .LEDC_RESOLUTION  = 8,
+    .output_mode      = SHOCK_MODE_AC_BIDIR,
+};
 
 // Matrix Data PIN
 #define PIN_PIXS 2
@@ -100,11 +107,11 @@ void setup() {
     else digitalWrite(pwCtlPin,  LOW); // 电源自锁
   }
 
-  // 获取 MAC 地址并拼接到 AP 名称后
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
+  // 获取 MAC 地址并拼接到 AP 名称后（底层 API）
+  uint8_t mac[6] = {0};
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
   char macStr[18];
-  sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X", 
+  sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X",
           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   Serial.print("MAC Address: ");
   Serial.println(macStr);
@@ -120,7 +127,8 @@ void setup() {
     String value = webServer.arg("value");
     Serial.println("滑条 " + sliderId + " 的值: " + value);
     slider_temp[sliderId.toInt()-1] = value.toInt();
-    shockPluseSenseSet(&shockPluse_s, slider_temp);
+    shockPluseSenseSet(&shockPluse_s, 
+      slider_temp);
     webServer.send(200, "text/plain", "OK");
   });
 
@@ -128,12 +136,28 @@ void setup() {
     String state = webServer.arg("state");
     Serial.println("开关状态: " + String(state == "true" ? "ON" : "OFF"));
     switch_temp = state == "true" ? 1 : 0;
+    if (switch_temp == 0) {
+      shockPluseStop(&shockPluse_s); // 关闭时释放残余电压
+    }
+    webServer.send(200, "text/plain", "OK");
+  });
+
+  webServer.on("/mode", HTTP_POST, []() {
+    String mode = webServer.arg("mode");
+    selectedMode_temp = mode;
+    int modeInt = mode.toInt();
+    if (modeInt < 0) modeInt = 0;
+    if (modeInt > 3) modeInt = 3;
+    shockPluse_s.output_mode = static_cast<shock_output_mode_t>(modeInt);
+    Serial.println("模式选择: " + selectedMode_temp);
     webServer.send(200, "text/plain", "OK");
   });
 
 
   // 初始化电刺激功能
   shockAllInit(&shockPluse_s);
+  // 确保初始输出模式与前端默认选项一致
+  shockPluse_s.output_mode = SHOCK_MODE_AC_BIDIR;
 
   initBoard();
   pixelsCheck();
@@ -227,11 +251,11 @@ void loop() {
   float x, y, z;
   if (myIMU->accelerationAvailable()) {
     myIMU->readAcceleration(x, y, z);
-    Serial.printf(">accelX: %f\n>accelY: %f\n>accelz: %f\n", x, y, z);
+    // Serial.printf(">accelX: %f\n>accelY: %f\n>accelz: %f\n", x, y, z);
   }
   if (myIMU->gyroscopeAvailable()) {
     myIMU->readGyroscope(x, y, z);
-    Serial.printf(">gyroX: %f\n>gyroY: %f\n>gyroZ: %f\n", x, y, z);
+    // Serial.printf(">gyroX: %f\n>gyroY: %f\n>gyroZ: %f\n", x, y, z);
   }
 
   int adcVal = analogRead(0); // 读 ADC1_CH0
@@ -257,79 +281,4 @@ void loop() {
     }
   }
 
-}
-
-// ------------------ 生成 HTML 的函数 ------------------
-
-
-
-String generateHTML() {
-  String html = "<html><head><meta charset='UTF-8'><title>SHOCK⚡8266 控制面板</title></head><body>"
-                "<h1>原始参数调节</h1>"
-                "<script>"
-                "function updateSlider(sliderId, value) {"
-                " document.getElementById('value' + sliderId).innerText = value;"
-                " fetch(`/slider`, {"
-                "   method: 'POST',"
-                "   headers: { 'Content-Type': 'application/x-www-form-urlencoded' },"
-                "   body: `slider=${sliderId}&value=${value}`"
-                " }).then(response => {"
-                "   if (!response.ok) throw new Error('Network response was not ok.');"
-                " }).catch(error => console.error('Fetch error:', error));"
-                "}"
-                "function updateSwitch(state) {"
-                " fetch(`/switch`, {"
-                "   method: 'POST',"
-                "   headers: { 'Content-Type': 'application/x-www-form-urlencoded' },"
-                "   body: `state=${state}`"
-                " }).then(response => {"
-                "   if (!response.ok) throw new Error('Network response was not ok.');"
-                " }).catch(error => console.error('Fetch error:', error));"
-                "}"
-                "function updateMode(mode) {"
-                " fetch(`/mode`, {"
-                "   method: 'POST',"
-                "   headers: { 'Content-Type': 'application/x-www-form-urlencoded' },"
-                "   body: `mode=${mode}`"
-                " }).then(response => {"
-                "   if (!response.ok) throw new Error('Network response was not ok.');"
-                " }).catch(error => console.error('Fetch error:', error));"
-                "}"
-                "</script>";
-
-  // 滑条 1: 感觉级数
-  html += "<div>感觉 级数 0~15: <input type='range' min='0' max='150' step='1' value='" + String(slider_temp[0]) + "' onchange='updateSlider(1, this.value)' />"
-          "<span id='value1'>" + String(slider_temp[0]) + "</span></div>";
-
-  // 滑条 2: 触发脚脉宽
-  html += "<div>触发脚 脉宽 us: <input type='range' min='0' max='150' step='1' value='" + String(slider_temp[1]) + "' onchange='updateSlider(2, this.value)' />"
-          "<span id='value2'>" + String(slider_temp[1]) + "</span></div>";
-
-  // 滑条 3: 触发脚周期
-  html += "<div>触发脚 周期 ms: <input type='range' min='0' max='30' step='1' value='" + String(slider_temp[2]) + "' onchange='updateSlider(3, this.value)' />"
-          "<span id='value3'>" + String(slider_temp[2]) + "</span></div>";
-
-  // 滑条 4: 触发/感觉 次数
-  html += "<div>触发脚 触发/感觉 个: <input type='range' min='0' max='100' step='1' value='" + String(slider_temp[3]) + "' onchange='updateSlider(4, this.value)' />"
-          "<span id='value4'>" + String(slider_temp[3]) + "</span></div>";
-
-  // 滑条 5: 触发每次感觉周期
-  html += "<div>触发每次感觉 周期 ms: <input type='range' min='0' max='1000' step='1' value='" + String(slider_temp[4]) + "' onchange='updateSlider(5, this.value)' />"
-          "<span id='value5'>" + String(slider_temp[4]) + "</span></div>";
-
-  // 开关对应 checkbox
-  String checkedStr = (switch_temp == 1) ? "checked" : "";
-  html += "<div><input type='checkbox' id='switch' onchange='updateSwitch(this.checked)' " + checkedStr + " /> 安全磁🥰贴哦</div>";
-
-  // 下拉框
-  html += "<div>模式选择: <select id='mode' onchange='updateMode(this.value)'>";
-  String modes[] = {"Option 0", "Option 1", "Option 2", "Option 3"};
-  for (String mode : modes) {
-      html += "<option value='" + mode + "'" + (mode.equals(selectedMode_temp) ? " selected" : "") + ">" + mode + "</option>";
-  }
-  html += "</select></div>";
-
-  html += "</body></html>";
-
-  return html;
 }
